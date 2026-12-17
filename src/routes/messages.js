@@ -123,10 +123,10 @@ router.delete(
   ...requireRole('owner'),
   ah(async (req, res) => {
     if (!isUuid(req.params.id)) throw new HttpError(404, 'not_found');
-    const { rows } = await query('delete from messages where id = $1 returning id, thread_id, images, kind', [req.params.id]);
+    const { rows } = await query('delete from messages where id = $1 returning id, thread_id, images, kind, meta', [req.params.id]);
     if (!rows[0]) throw new HttpError(404, 'not_found');
     // product photos inside order messages are shared with the catalog: never delete those files
-    if (rows[0].kind !== 'order') await removeByUrls(rows[0].images);
+    if (rows[0].kind !== 'order' && !(rows[0].meta && rows[0].meta.shared)) await removeByUrls(rows[0].images);
     emitMessage('message:deleted', { id: rows[0].id, thread_id: rows[0].thread_id });
     res.json({ ok: true });
   })
@@ -142,7 +142,7 @@ router.post(
     const m = rows[0];
     if (!m || !m.images.includes(d.url)) throw new HttpError(404, 'not_found');
     const images = m.images.filter((u) => u !== d.url);
-    if (m.kind !== 'order') await removeByUrls([d.url]);
+    if (m.kind !== 'order' && !(m.meta && m.meta.shared)) await removeByUrls([d.url]);
     if (!images.length && !m.body) {
       await query('delete from messages where id = $1', [m.id]);
       emitMessage('message:deleted', { id: m.id, thread_id: m.thread_id });

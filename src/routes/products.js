@@ -2,7 +2,8 @@ const router = require('express').Router();
 const { z } = require('zod');
 const { query, tx } = require('../db');
 const { ah, HttpError, isUuid, likeEscape } = require('../utils');
-const { optionalAuth, requireRole } = require('../middleware/auth');
+const { optionalAuth, requireAuth, requireRole } = require('../middleware/auth');
+const { createMessage, emitMessage } = require('../services/messages');
 const { broadcast, emit } = require('../realtime');
 const { isOurUrl, removeByUrls } = require('../storage');
 
@@ -91,7 +92,25 @@ router.get(
   })
 );
 
-// Builds the Telegram "Ask price" link. It carries everything about the product except the image and the price.
+// The "ask price" text: everything about the product except the price (the owner answers with the price).
+async function askText(p, lang) {
+  const en = lang === 'en';
+  const genderLabel = { boys: en ? 'Boys' : 'ወንዶች', girls: en ? 'Girls' : 'ሴቶች', both: en ? 'Boys & Girls' : 'ለሁለቱም' }[p.gender];
+  const lines = [
+    'ABUGIDA',
+    en ? 'Price inquiry' : 'የዋጋ ጥያቄ',
+    '',
+    `${en ? 'Product' : 'ምርት'}: ${en && p.name_en ? p.name_en : p.name}`,
+    `${en ? 'Code' : 'ኮድ'}: ${p.code}`,
+    `${en ? 'Type' : 'ዓይነት'}: ${en ? p.type_en : p.type_am}`,
+    `${en ? 'For' : 'ለ'}: ${genderLabel}`,
+  ];
+  const desc = en ? p.description_en || p.description : p.description || p.description_en;
+  if (desc) lines.push(`${en ? 'Description' : 'ማብራሪያ'}: ${desc}`);
+  return lines.join('\n');
+}
+
+// Telegram "Ask price" link (for visitors who are not logged in).
 router.get(
   '/:id/ask',
   ah(async (req, res) => {
@@ -100,21 +119,32 @@ router.get(
     if (!p || p.hidden || p.type_hidden) throw new HttpError(404, 'not_found');
     const { rows } = await query("select value from settings where key = 'tg_username'");
     const username = (rows[0] && rows[0].value) || '';
-    const en = req.query.lang === 'en';
-    const genderLabel = { boys: en ? 'Boys' : 'ወንዶች', girls: en ? 'Girls' : 'ሴቶች', both: en ? 'Boys & Girls' : 'ለሁለቱም' }[p.gender];
-    const lines = [
-      'ABUGIDA',
-      en ? 'Price inquiry' : 'የዋጋ ጥያቄ',
-      '',
-      `${en ? 'Product' : 'ምርት'}: ${en && p.name_en ? p.name_en : p.name}`,
-      `${en ? 'Code' : 'ኮድ'}: ${p.code}`,
-      `${en ? 'Type' : 'ዓይነት'}: ${en ? p.type_en : p.type_am}`,
-      `${en ? 'For' : 'ለ'}: ${genderLabel}`,
-    ];
-    const desc = en ? p.description_en || p.description : p.description || p.description_en;
-    if (desc) lines.push(`${en ? 'Description' : 'ማብራሪያ'}: ${desc}`);
-    const text = lines.join('\n');
+    const text = await askText(p, req.query.lang === 'en' ? 'en' : 'am');
     res.json({ text, username, url: username ? `https://t.me/${username}?text=${encodeURIComponent(text)}` : null });
+  })
+);
+
+// "Ask price" for logged-in customers / admins: posts the product photo + info into their chat with the owner.
+router.post(
+  '/:id/ask-chat',
+  requireAuth,
+  ah(async (req, res) => {
+    if (!isUuid(req.params.id)) throw new HttpError(404, 'not_found');
+    if (req.user.role === 'owner') throw new HttpError(400, 'use_thread');
+    const p = await getOne(req.params.id);
+    if (!p || p.hidden || p.type_hidden) throw new HttpError(404, 'not_found');
+    const text = await askText(p, req.body && req.body.lang === 'en' ? 'en' : 'am');
+    const msg = await tx((c) =>
+      createMessage(c, {
+        threadId: req.user.id,
+        senderId: req.user.id,
+        body: text,
+        images: (p.images || []).slice(0, 1),
+        meta: { shared: true, product_id: p.id }, // the photo belongs to the catalog: never delete the file with the message
+      })
+    );
+    emitMessage('message:new', msg);
+    res.status(201).json(msg);
   })
 );
 
